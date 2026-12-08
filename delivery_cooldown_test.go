@@ -41,13 +41,20 @@ func (c *fakeCooldownClock) advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-func newTrackerForTest(clock *fakeCooldownClock) *deliveryCooldownTracker {
+func newTrackerForTest(clock *fakeCooldownClock) *DeliveryCooldownTracker {
 	return newDeliveryCooldownTracker(clock.nowFn)
 }
 
+// windowRemaining reports how much of the current window is left, or zero outside a window. It
+// reads it through TakeDiscardWarning, so callers must not depend on the discard warning state.
+func windowRemaining(tracker *DeliveryCooldownTracker) time.Duration {
+	_, remaining := tracker.TakeDiscardWarning()
+	return remaining
+}
+
 // failPastWindow records an unexpected failure and then advances the clock past the window it opened.
-func failPastWindow(t *testing.T, tracker *deliveryCooldownTracker, clock *fakeCooldownClock) time.Duration {
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+func failPastWindow(t *testing.T, tracker *DeliveryCooldownTracker, clock *fakeCooldownClock) time.Duration {
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	clock.advance(window + time.Second)
 	return window
@@ -55,8 +62,8 @@ func failPastWindow(t *testing.T, tracker *deliveryCooldownTracker, clock *fakeC
 
 func TestCooldownTrackerStartsOutsideCooldown(t *testing.T) {
 	tracker := newTrackerForTest(newFakeCooldownClock())
-	assert.False(t, tracker.inCooldown())
-	assert.Equal(t, time.Duration(0), tracker.remaining())
+	assert.False(t, tracker.InCooldown())
+	assert.Equal(t, time.Duration(0), windowRemaining(tracker))
 }
 
 func TestCooldownTrackerWindowDoublesPerFailedProbeUpToCeiling(t *testing.T) {
@@ -76,21 +83,21 @@ func TestCooldownTrackerInWindowFailureDoesNotLengthenWindow(t *testing.T) {
 	clock := newFakeCooldownClock()
 	tracker := newTrackerForTest(clock)
 
-	preWindowToken := tracker.beginDelivery()
-	window, opened := tracker.recordUnexpectedFailure(preWindowToken)
+	preWindowToken := tracker.BeginDelivery()
+	window, opened := tracker.RecordUnexpectedFailure(preWindowToken)
 	require.True(t, opened)
 	require.Equal(t, 5*time.Minute, window)
 
 	// A result arriving while the window is open is from a delivery that was already in flight;
 	// its token is stale, so it does not extend the window or advance the doubling sequence.
 	clock.advance(time.Minute)
-	_, openedAgain := tracker.recordUnexpectedFailure(preWindowToken)
+	_, openedAgain := tracker.RecordUnexpectedFailure(preWindowToken)
 	assert.False(t, openedAgain)
-	assert.Equal(t, 4*time.Minute, tracker.remaining())
+	assert.Equal(t, 4*time.Minute, windowRemaining(tracker))
 
 	// The next failed probe doubles once, to 10 minutes, not twice.
 	clock.advance(4*time.Minute + time.Second)
-	window, opened = tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened = tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, 10*time.Minute, window)
 }
@@ -100,11 +107,11 @@ func TestCooldownTrackerResetsAfterTwoConsecutiveSuccesses(t *testing.T) {
 	tracker := newTrackerForTest(clock)
 
 	failPastWindow(t, tracker, clock)
-	tracker.recordSuccess(tracker.beginDelivery())
-	tracker.recordSuccess(tracker.beginDelivery())
+	tracker.RecordSuccess(tracker.BeginDelivery())
+	tracker.RecordSuccess(tracker.BeginDelivery())
 
 	// The retry state has reset, so a new unexpected failure starts over at the initial delay.
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, 5*time.Minute, window)
 }
@@ -114,9 +121,9 @@ func TestCooldownTrackerSingleSuccessDoesNotReset(t *testing.T) {
 	tracker := newTrackerForTest(clock)
 
 	failPastWindow(t, tracker, clock)
-	tracker.recordSuccess(tracker.beginDelivery())
+	tracker.RecordSuccess(tracker.BeginDelivery())
 
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, 10*time.Minute, window)
 }
@@ -125,15 +132,15 @@ func TestCooldownTrackerOrdinaryFailureBreaksSuccessStreakWithoutOpeningWindow(t
 	clock := newFakeCooldownClock()
 	tracker := newTrackerForTest(clock)
 
-	tracker.recordFailure(tracker.beginDelivery())
-	assert.False(t, tracker.inCooldown())
+	tracker.RecordFailure(tracker.BeginDelivery())
+	assert.False(t, tracker.InCooldown())
 
 	failPastWindow(t, tracker, clock)
-	tracker.recordSuccess(tracker.beginDelivery())
-	tracker.recordFailure(tracker.beginDelivery()) // breaks the streak; the two successes around it are not consecutive
-	tracker.recordSuccess(tracker.beginDelivery())
+	tracker.RecordSuccess(tracker.BeginDelivery())
+	tracker.RecordFailure(tracker.BeginDelivery()) // breaks the streak; the two successes around it are not consecutive
+	tracker.RecordSuccess(tracker.BeginDelivery())
 
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, 10*time.Minute, window)
 }
@@ -142,16 +149,16 @@ func TestCooldownTrackerRemaining(t *testing.T) {
 	clock := newFakeCooldownClock()
 	tracker := newTrackerForTest(clock)
 
-	_, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	_, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 
 	clock.advance(2 * time.Minute)
-	assert.Equal(t, 3*time.Minute, tracker.remaining())
-	assert.True(t, tracker.inCooldown())
+	assert.Equal(t, 3*time.Minute, windowRemaining(tracker))
+	assert.True(t, tracker.InCooldown())
 
 	clock.advance(3*time.Minute + time.Second)
-	assert.Equal(t, time.Duration(0), tracker.remaining())
-	assert.False(t, tracker.inCooldown())
+	assert.Equal(t, time.Duration(0), windowRemaining(tracker))
+	assert.False(t, tracker.InCooldown())
 }
 
 // configWithCooldownClock returns the standard test configuration instrumented so that cooldown
@@ -351,42 +358,42 @@ func TestStaleInFlightSuccessesDoNotCountTowardReset(t *testing.T) {
 
 	// Three deliveries were dispatched concurrently with the same token; the first fails and opens
 	// a window, so the other two results are stale and must not advance the success streak.
-	inFlight := ed.cooldown.beginDelivery()
+	inFlight := ed.cooldown.BeginDelivery()
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: inFlight})
-	require.True(t, ed.cooldown.inCooldown())
+	require.True(t, ed.cooldown.InCooldown())
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: true}, token: inFlight})
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: true}, token: inFlight})
 
 	// The retry state did not reset: the probe's failure opens a doubled window.
 	clock.advance(5*time.Minute + time.Second)
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
-	assert.Equal(t, 10*time.Minute, ed.cooldown.remaining())
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
+	assert.Equal(t, 10*time.Minute, windowRemaining(ed.cooldown))
 }
 
 func TestStaleInFlightFailureAfterWindowElapsesDoesNotStepLadder(t *testing.T) {
 	clock := newFakeCooldownClock()
 	ed := newDispatcherForResultTests(clock)
 
-	inFlight := ed.cooldown.beginDelivery()
+	inFlight := ed.cooldown.BeginDelivery()
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: inFlight})
-	require.True(t, ed.cooldown.inCooldown())
+	require.True(t, ed.cooldown.InCooldown())
 
 	// A result from a delivery that was in flight when the window opened lands after the window
 	// has elapsed. It is stale, so it neither reopens nor doubles the window.
 	clock.advance(5*time.Minute + time.Second)
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: inFlight})
-	assert.False(t, ed.cooldown.inCooldown())
+	assert.False(t, ed.cooldown.InCooldown())
 
 	// The actual probe failure steps the ladder exactly once.
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
-	assert.Equal(t, 10*time.Minute, ed.cooldown.remaining())
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
+	assert.Equal(t, 10*time.Minute, windowRemaining(ed.cooldown))
 }
 
 func TestStaleResultStillCalibratesServerTime(t *testing.T) {
 	clock := newFakeCooldownClock()
 	ed := newDispatcherForResultTests(clock)
 
-	inFlight := ed.cooldown.beginDelivery()
+	inFlight := ed.cooldown.BeginDelivery()
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: inFlight})
 	serverTime := ldtime.UnixMillisecondTime(999999)
 	stale := EventSenderResult{Success: true, TimeFromServer: serverTime}
@@ -398,16 +405,16 @@ func TestCooldownTrackerReportsResumeOnFirstPostWindowSuccess(t *testing.T) {
 	clock := newFakeCooldownClock()
 	tracker := newTrackerForTest(clock)
 
-	assert.False(t, tracker.recordSuccess(tracker.beginDelivery())) // no window has ever opened
+	assert.False(t, tracker.RecordSuccess(tracker.BeginDelivery())) // no window has ever opened
 
-	_, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	_, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
-	assert.False(t, tracker.recordSuccess(tracker.beginDelivery())) // defensive: in-window success changes nothing
+	assert.False(t, tracker.RecordSuccess(tracker.BeginDelivery())) // defensive: in-window success changes nothing
 	assert.Equal(t, 0, tracker.consecutiveSuccesses)
 
 	clock.advance(5*time.Minute + time.Second)
-	assert.True(t, tracker.recordSuccess(tracker.beginDelivery()))  // the probe ends the window
-	assert.False(t, tracker.recordSuccess(tracker.beginDelivery())) // only reported once
+	assert.True(t, tracker.RecordSuccess(tracker.BeginDelivery()))  // the probe ends the window
+	assert.False(t, tracker.RecordSuccess(tracker.BeginDelivery())) // only reported once
 }
 
 func TestInWindowDiscardOfSummaryCountersAndIndexRecovery(t *testing.T) {
@@ -447,30 +454,30 @@ func TestBoundaryRoundSiblingsAreStaleAfterProbeSuccess(t *testing.T) {
 
 	// Window opens; after it elapses, three deliveries are dispatched concurrently in the
 	// boundary round, all sharing the same token.
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
 	clock.advance(5*time.Minute + time.Second)
-	boundaryToken := ed.cooldown.beginDelivery()
+	boundaryToken := ed.cooldown.BeginDelivery()
 
 	// The probe's success ends the round; the sibling success must not combine with it into a
 	// reset, and the sibling failure must not open a window (the next round's failure does).
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: true}, token: boundaryToken})
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: true}, token: boundaryToken})
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: boundaryToken})
-	require.False(t, ed.cooldown.inCooldown())
+	require.False(t, ed.cooldown.InCooldown())
 
 	// The retry state was not reset (the sibling failure also broke the streak), so the next
 	// failed delivery opens a doubled window.
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
-	assert.Equal(t, 10*time.Minute, ed.cooldown.remaining())
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
+	assert.Equal(t, 10*time.Minute, windowRemaining(ed.cooldown))
 }
 
 func TestBoundaryRoundSiblingsAreStaleAfterRecoverableProbeFailure(t *testing.T) {
 	clock := newFakeCooldownClock()
 	ed := newDispatcherForResultTests(clock)
 
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
 	clock.advance(5*time.Minute + time.Second)
-	boundaryToken := ed.cooldown.beginDelivery()
+	boundaryToken := ed.cooldown.BeginDelivery()
 
 	// The probe fails recoverably, which also ends the boundary round: the two sibling successes
 	// are stale and must not combine into a reset. (A sibling unexpected failure in this round
@@ -480,8 +487,8 @@ func TestBoundaryRoundSiblingsAreStaleAfterRecoverableProbeFailure(t *testing.T)
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: true}, token: boundaryToken})
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: true}, token: boundaryToken})
 
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
-	assert.Equal(t, 10*time.Minute, ed.cooldown.remaining())
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
+	assert.Equal(t, 10*time.Minute, windowRemaining(ed.cooldown))
 }
 
 func TestNoSpuriousResumeAfterRecoverableFailures(t *testing.T) {
@@ -489,11 +496,11 @@ func TestNoSpuriousResumeAfterRecoverableFailures(t *testing.T) {
 	tracker := newTrackerForTest(clock)
 
 	failPastWindow(t, tracker, clock)
-	tracker.recordFailure(tracker.beginDelivery()) // the probe fails recoverably; the window is over
+	tracker.RecordFailure(tracker.BeginDelivery()) // the probe fails recoverably; the window is over
 
 	// Much later, an ordinary success must not be reported as a cooldown resumption.
 	clock.advance(1000 * time.Minute)
-	assert.False(t, tracker.recordSuccess(tracker.beginDelivery()))
+	assert.False(t, tracker.RecordSuccess(tracker.BeginDelivery()))
 }
 
 func TestProcessorTreats413ResultAsOrdinaryFailure(t *testing.T) {
@@ -502,8 +509,8 @@ func TestProcessorTreats413ResultAsOrdinaryFailure(t *testing.T) {
 
 	// A 413 result carries neither Unexpected nor MustShutDown; the processor must not open a
 	// window for it.
-	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: false, StatusCode: 413}, token: ed.cooldown.beginDelivery()})
-	assert.False(t, ed.cooldown.inCooldown())
+	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: false, StatusCode: 413}, token: ed.cooldown.BeginDelivery()})
+	assert.False(t, ed.cooldown.InCooldown())
 }
 
 func TestDiscardLogsWarnOncePerWindowThenDebug(t *testing.T) {
@@ -561,10 +568,10 @@ func TestOrdinaryFailureOutsideAWindowDoesNotStaleConcurrentResults(t *testing.T
 	// During healthy operation (no window has ever opened), an ordinary failure must not close a
 	// boundary round that does not exist: a concurrent unexpected failure in the same round must
 	// still open a window.
-	roundToken := ed.cooldown.beginDelivery()
+	roundToken := ed.cooldown.BeginDelivery()
 	ed.handleSenderResult(senderResult{result: EventSenderResult{Success: false, StatusCode: 503}, token: roundToken})
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: roundToken})
-	assert.True(t, ed.cooldown.inCooldown())
+	assert.True(t, ed.cooldown.InCooldown())
 }
 
 func TestIdentifyOnlyInWindowDiscardForgetsTheContext(t *testing.T) {
@@ -690,7 +697,7 @@ func TestUnexpectedFailureResultDoesNotCalibrateServerTime(t *testing.T) {
 	serverTime := ldtime.UnixMillisecondTime(777777)
 	ed.handleSenderResult(senderResult{
 		result: EventSenderResult{Unexpected: true, StatusCode: 401, TimeFromServer: serverTime},
-		token:  ed.cooldown.beginDelivery(),
+		token:  ed.cooldown.BeginDelivery(),
 	})
 	assert.Equal(t, ldtime.UnixMillisecondTime(0), ed.lastKnownPastTime)
 }
@@ -699,22 +706,27 @@ func TestZeroTokenIsNeverCurrent(t *testing.T) {
 	clock := newFakeCooldownClock()
 	tracker := newTrackerForTest(clock)
 
-	// An unstamped payload (the zero windowToken) must never pass for a live delivery, whether or
-	// not a window has ever existed.
-	assert.False(t, tracker.isCurrent(windowToken{}))
-	_, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	// An unstamped payload (the zero WindowToken) must never pass for a live delivery, whether or
+	// not a window has ever existed. Before any window, its unexpected failure opens none.
+	_, opened := tracker.RecordUnexpectedFailure(WindowToken{})
+	assert.False(t, opened)
+	assert.False(t, tracker.InCooldown())
+
+	_, opened = tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	clock.advance(cooldownInitialDelay + time.Second)
-	assert.False(t, tracker.isCurrent(windowToken{}))
+	// After the window elapses, its failure does not end the window either: the probe below is
+	// still reported as the resumption.
+	tracker.RecordFailure(WindowToken{})
 
 	before := tracker.consecutiveSuccesses
-	assert.False(t, tracker.recordSuccess(windowToken{}))
+	assert.False(t, tracker.RecordSuccess(WindowToken{}))
 	assert.Equal(t, before, tracker.consecutiveSuccesses)
 
 	// Unstamped failures are not real delivery outcomes and must not break the streak either.
-	require.True(t, tracker.recordSuccess(tracker.beginDelivery())) // the probe; streak is 1
-	tracker.recordFailure(windowToken{})
-	_, opened = tracker.recordUnexpectedFailure(windowToken{})
+	require.True(t, tracker.RecordSuccess(tracker.BeginDelivery())) // the probe; streak is 1
+	tracker.RecordFailure(WindowToken{})
+	_, opened = tracker.RecordUnexpectedFailure(WindowToken{})
 	require.False(t, opened)
 	assert.Equal(t, 1, tracker.consecutiveSuccesses)
 }
@@ -724,23 +736,23 @@ func TestStaleOrdinaryFailureCannotCancelTheNextWindow(t *testing.T) {
 	ed := newDispatcherForResultTests(clock)
 
 	// A delivery is in flight when a concurrent delivery's failure opens the window.
-	inFlight := ed.cooldown.beginDelivery()
+	inFlight := ed.cooldown.BeginDelivery()
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: inFlight})
-	require.True(t, ed.cooldown.inCooldown())
+	require.True(t, ed.cooldown.InCooldown())
 
 	// The window elapses and a probe is dispatched; then the straggler's recoverable failure
 	// lands. It is stale: were it allowed to end the already-elapsed window, it would close the
 	// boundary round and stale the probe, so the probe's failure would open no window at all.
 	clock.advance(cooldownInitialDelay + time.Second)
-	probe := ed.cooldown.beginDelivery()
+	probe := ed.cooldown.BeginDelivery()
 	ed.handleSenderResult(senderResult{
 		result: EventSenderResult{Success: false, StatusCode: 503},
 		token:  inFlight,
 	})
 
 	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: probe})
-	assert.True(t, ed.cooldown.inCooldown())
-	assert.Equal(t, 10*time.Minute, ed.cooldown.remaining())
+	assert.True(t, ed.cooldown.InCooldown())
+	assert.Equal(t, 10*time.Minute, windowRemaining(ed.cooldown))
 }
 
 func TestStaleFailureBetweenSuccessesPreventsLadderReset(t *testing.T) {
@@ -750,14 +762,14 @@ func TestStaleFailureBetweenSuccessesPreventsLadderReset(t *testing.T) {
 	// The probe and a sibling are dispatched together in the boundary round; the probe succeeds,
 	// staling the sibling, and then the sibling's real failure lands.
 	failPastWindow(t, tracker, clock) // one failed probe on the ladder
-	boundaryToken := tracker.beginDelivery()
-	require.True(t, tracker.recordSuccess(boundaryToken))
-	tracker.recordFailure(boundaryToken)
-	tracker.recordSuccess(tracker.beginDelivery())
+	boundaryToken := tracker.BeginDelivery()
+	require.True(t, tracker.RecordSuccess(boundaryToken))
+	tracker.RecordFailure(boundaryToken)
+	tracker.RecordSuccess(tracker.BeginDelivery())
 
 	// Success, failure, success: the successes were not consecutive, so the ladder did not reset
 	// and the next failed probe opens the doubled window.
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, 10*time.Minute, window)
 }
@@ -767,17 +779,17 @@ func TestStaleUnexpectedFailureBetweenSuccessesPreventsLadderReset(t *testing.T)
 	tracker := newTrackerForTest(clock)
 
 	failPastWindow(t, tracker, clock)
-	boundaryToken := tracker.beginDelivery()
-	require.True(t, tracker.recordSuccess(boundaryToken))
+	boundaryToken := tracker.BeginDelivery()
+	require.True(t, tracker.RecordSuccess(boundaryToken))
 
 	// The stale sibling's unexpected failure breaks the streak but neither opens nor steps.
-	window, opened := tracker.recordUnexpectedFailure(boundaryToken)
+	window, opened := tracker.RecordUnexpectedFailure(boundaryToken)
 	require.False(t, opened)
 	require.Equal(t, time.Duration(0), window)
-	require.False(t, tracker.inCooldown())
-	tracker.recordSuccess(tracker.beginDelivery())
+	require.False(t, tracker.InCooldown())
+	tracker.RecordSuccess(tracker.BeginDelivery())
 
-	window, opened = tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened = tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, 10*time.Minute, window)
 }
@@ -785,22 +797,22 @@ func TestStaleUnexpectedFailureBetweenSuccessesPreventsLadderReset(t *testing.T)
 func TestDefaultClockOpensWindow(t *testing.T) {
 	// Production passes no clock; the default real-time clock path must work end to end.
 	tracker := newDeliveryCooldownTracker(nil)
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, cooldownInitialDelay, window)
-	assert.True(t, tracker.inCooldown())
-	assert.Greater(t, tracker.remaining(), cooldownInitialDelay-time.Minute)
+	assert.True(t, tracker.InCooldown())
+	assert.Greater(t, windowRemaining(tracker), cooldownInitialDelay-time.Minute)
 }
 
 func TestWindowBoundaryInstantIsOutsideCooldown(t *testing.T) {
 	clock := newFakeCooldownClock()
 	tracker := newTrackerForTest(clock)
 
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	clock.advance(window)
-	assert.False(t, tracker.inCooldown())
-	assert.Equal(t, time.Duration(0), tracker.remaining())
+	assert.False(t, tracker.InCooldown())
+	assert.Equal(t, time.Duration(0), windowRemaining(tracker))
 }
 
 func TestResultClaimingBothSuccessAndUnexpectedFailureOpensWindow(t *testing.T) {
@@ -1038,16 +1050,15 @@ func TestParallelSuccessesInOneNonBoundaryRoundCountIndividually(t *testing.T) {
 	tracker := newTrackerForTest(clock)
 
 	failPastWindow(t, tracker, clock)              // one failed probe on the ladder
-	tracker.recordFailure(tracker.beginDelivery()) // a recoverable probe ends the window
+	tracker.RecordFailure(tracker.BeginDelivery()) // a recoverable probe ends the window
 
 	// Outside a window boundary, concurrently dispatched deliveries share a token and each counts
 	// toward the streak: the reset threshold counts successful deliveries, not rounds.
-	roundToken := tracker.beginDelivery()
-	require.False(t, tracker.recordSuccess(roundToken))
-	require.True(t, tracker.isCurrent(roundToken))
-	tracker.recordSuccess(roundToken)
+	roundToken := tracker.BeginDelivery()
+	require.False(t, tracker.RecordSuccess(roundToken))
+	tracker.RecordSuccess(roundToken)
 
-	window, opened := tracker.recordUnexpectedFailure(tracker.beginDelivery())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, cooldownInitialDelay, window, "two successes in one round reset the ladder")
 }
@@ -1074,7 +1085,7 @@ func TestInWindowDiscardZeroesEventsInLastBatch(t *testing.T) {
 
 	// An in-window discard dispatches no batch, so the diagnostic batch-size stat must not
 	// report one.
-	_, opened := ed.cooldown.recordUnexpectedFailure(ed.cooldown.beginDelivery())
+	_, opened := ed.cooldown.RecordUnexpectedFailure(ed.cooldown.BeginDelivery())
 	require.True(t, opened)
 	ed.outbox.addEvent(rawEvent{data: json.RawMessage(`{"kind":"custom","key":"b"}`)})
 	ed.triggerFlush(nil)
@@ -1086,20 +1097,20 @@ func TestLadderPositionSurvivesRecoverablyEndedWindow(t *testing.T) {
 	clock := newFakeCooldownClock()
 	ed := newDispatcherForResultTests(clock)
 
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
-	require.Equal(t, cooldownInitialDelay, ed.cooldown.remaining())
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
+	require.Equal(t, cooldownInitialDelay, windowRemaining(ed.cooldown))
 
 	// The probe fails recoverably: the window ends without opening a new one, but the ladder
 	// position is preserved, so the next unexpected failure opens the next rung.
 	clock.advance(cooldownInitialDelay + time.Second)
 	ed.handleSenderResult(senderResult{
 		result: EventSenderResult{Success: false, StatusCode: 503},
-		token:  ed.cooldown.beginDelivery(),
+		token:  ed.cooldown.BeginDelivery(),
 	})
-	require.False(t, ed.cooldown.inCooldown())
+	require.False(t, ed.cooldown.InCooldown())
 
-	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.beginDelivery()})
-	assert.Equal(t, 10*time.Minute, ed.cooldown.remaining())
+	ed.handleSenderResult(senderResult{result: unexpectedResult(), token: ed.cooldown.BeginDelivery()})
+	assert.Equal(t, 10*time.Minute, windowRemaining(ed.cooldown))
 }
 
 func TestRecordingContinuesThroughoutWindow(t *testing.T) {
@@ -1126,6 +1137,244 @@ func TestRecordingContinuesThroughoutWindow(t *testing.T) {
 	assert.Equal(t, 0, dropped)
 
 	clock.advance(cooldownInitialDelay + time.Second)
+	ep.RecordEvaluation(fe)
+	ep.Flush()
+	assertEventsReceived(t, es, anyIndexEvent(), anySummaryEvent())
+	es.assertNoMoreEvents(t)
+}
+
+func TestCooldownTrackerDiscardWarningOncePerWindow(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := newTrackerForTest(clock)
+	tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	clock.advance(time.Minute)
+
+	first, remaining := tracker.TakeDiscardWarning()
+	assert.True(t, first, "the first discard in a window warns")
+	assert.Equal(t, 4*time.Minute, remaining)
+	first, _ = tracker.TakeDiscardWarning()
+	assert.False(t, first, "later discards in the same window do not")
+
+	clock.advance(4*time.Minute + time.Second)
+	tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	first, remaining = tracker.TakeDiscardWarning()
+	assert.True(t, first, "a new window warns again")
+	assert.Equal(t, 10*time.Minute, remaining)
+}
+
+func TestCooldownTrackerDiscardWarningOutsideWindowReportsNothing(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := newTrackerForTest(clock)
+
+	first, remaining := tracker.TakeDiscardWarning()
+	assert.False(t, first, "there is no window to warn about")
+	assert.Equal(t, time.Duration(0), remaining)
+
+	// A caller saw the window, then the tracker was reset before it took the warning: the late call
+	// must not warn, and must not use up the warning of the next window.
+	tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	require.True(t, tracker.InCooldown())
+	tracker.Reset()
+	first, remaining = tracker.TakeDiscardWarning()
+	assert.False(t, first, "a reset window is not warned about")
+	assert.Equal(t, time.Duration(0), remaining)
+
+	tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	first, _ = tracker.TakeDiscardWarning()
+	assert.True(t, first, "the next window still warns")
+}
+
+func TestCooldownTrackerZeroValueIsUsable(t *testing.T) {
+	var tracker DeliveryCooldownTracker
+	assert.False(t, tracker.InCooldown())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	require.True(t, opened)
+	assert.Equal(t, cooldownInitialDelay, window)
+	assert.True(t, tracker.InCooldown())
+	first, remaining := tracker.TakeDiscardWarning()
+	assert.True(t, first)
+	assert.Greater(t, remaining, cooldownInitialDelay-time.Minute)
+	tracker.Reset()
+	assert.False(t, tracker.InCooldown())
+}
+
+func TestProcessorWithZeroValueTrackerEntersCooldown(t *testing.T) {
+	config, _ := configWithCooldownClock()
+	tracker := &DeliveryCooldownTracker{}
+	config.DeliveryCooldownTracker = tracker
+	ep, es := createEventProcessorAndSender(config)
+	defer ep.Close()
+
+	enterCooldown(t, ep, es, unexpectedResult())
+	assert.True(t, tracker.InCooldown())
+}
+
+func TestCooldownTrackerResetEndsWindowAndRestartsBackoff(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := newTrackerForTest(clock)
+	failPastWindow(t, tracker, clock)
+	_, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery()) // the second rung
+	require.True(t, opened)
+	_, _ = tracker.TakeDiscardWarning()
+
+	tracker.Reset()
+	assert.False(t, tracker.InCooldown(), "Reset ends the window")
+	assert.Equal(t, time.Duration(0), windowRemaining(tracker))
+
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	require.True(t, opened)
+	assert.Equal(t, cooldownInitialDelay, window, "the backoff starts over")
+	first, _ := tracker.TakeDiscardWarning()
+	assert.True(t, first, "the first window after Reset warns")
+}
+
+func TestCooldownTrackerResetMakesEarlierDeliveriesStale(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := newTrackerForTest(clock)
+
+	// A delivery begins, then the tracker is reset (for example, because the credential the
+	// delivery used was replaced) before its outcome comes back.
+	inFlight := tracker.BeginDelivery()
+	tracker.Reset()
+
+	_, opened := tracker.RecordUnexpectedFailure(inFlight)
+	assert.False(t, opened, "a delivery that began before Reset must not open a window")
+	assert.False(t, tracker.InCooldown())
+	assert.False(t, tracker.RecordSuccess(inFlight))
+	assert.Equal(t, 0, tracker.consecutiveSuccesses, "a stale success does not count toward the reset threshold")
+}
+
+func TestCooldownTrackerResetOutsideWindowKeepsWorking(t *testing.T) {
+	tracker := newTrackerForTest(newFakeCooldownClock())
+	tracker.Reset()
+	assert.False(t, tracker.InCooldown())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	require.True(t, opened)
+	assert.Equal(t, cooldownInitialDelay, window)
+}
+
+// TestCooldownTrackerConcurrentUse exercises every method from many goroutines at once so the race
+// detector can verify the tracker is safe for concurrent use.
+func TestCooldownTrackerConcurrentUse(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := newTrackerForTest(clock)
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if tracker.InCooldown() {
+				_, _ = tracker.TakeDiscardWarning()
+			}
+			token := tracker.BeginDelivery()
+			switch i % 4 {
+			case 0:
+				tracker.RecordUnexpectedFailure(token)
+			case 1:
+				tracker.RecordFailure(token)
+			case 2:
+				tracker.RecordSuccess(token)
+			default:
+				tracker.Reset()
+			}
+			clock.advance(time.Minute)
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestNewDeliveryCooldownTrackerStartsOutsideCooldown(t *testing.T) {
+	tracker := NewDeliveryCooldownTracker()
+	assert.False(t, tracker.InCooldown())
+	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
+	require.True(t, opened)
+	assert.Equal(t, cooldownInitialDelay, window)
+	assert.True(t, tracker.InCooldown())
+}
+
+func TestProcessorUsesProvidedTrackerAndResetResumesDelivery(t *testing.T) {
+	config, clock := configWithCooldownClock()
+	tracker := newDeliveryCooldownTracker(clock.nowFn)
+	config.DeliveryCooldownTracker = tracker
+	ep, es := createEventProcessorAndSender(config)
+	defer ep.Close()
+
+	enterCooldown(t, ep, es, unexpectedResult())
+	require.True(t, tracker.InCooldown(), "the processor records outcomes on the tracker it was given")
+
+	// Resetting the tracker ends the window at once: the next flush delivers rather than discards,
+	// without the clock reaching the end of the window.
+	tracker.Reset()
+	message := json.RawMessage(`{"kind":"raw","arbitrary":["after-reset"]}`)
+	ep.RecordRawEvent(message)
+	ep.Flush()
+	assertEventsReceived(t, es, m.JSONEqual(message))
+	es.assertNoMoreEvents(t)
+}
+
+func TestDeliveryInFlightAcrossResetCannotOpenWindow(t *testing.T) {
+	config, clock := configWithCooldownClock()
+	tracker := newDeliveryCooldownTracker(clock.nowFn)
+	config.DeliveryCooldownTracker = tracker
+	ep, es := createEventProcessorAndSender(config)
+	defer ep.Close()
+
+	// A delivery that will fail unexpectedly is held in flight while the tracker is reset.
+	gateCh := make(chan struct{})
+	waitingCh := make(chan struct{}, 10)
+	es.setGate(gateCh, waitingCh)
+	es.setResult(unexpectedResult())
+	ep.RecordRawEvent(json.RawMessage(`{"kind":"raw","arbitrary":["in-flight"]}`))
+	ep.Flush()
+	<-waitingCh
+	es.awaitEvent(t)
+
+	tracker.Reset()
+	es.setResult(EventSenderResult{Success: true})
+	close(gateCh)
+	// Two syncs: the first lets the flush worker publish its result, the second lets the main loop
+	// consume it.
+	ep.waitUntilInactive()
+	ep.waitUntilInactive()
+	assert.False(t, tracker.InCooldown(), "the failure of a delivery that began before Reset opened a window")
+
+	message := json.RawMessage(`{"kind":"raw","arbitrary":["after-reset"]}`)
+	ep.RecordRawEvent(message)
+	ep.Flush()
+	assertEventsReceived(t, es, m.JSONEqual(message))
+}
+
+func TestRefusalOfDeliveryInFlightAcrossResetForgetsItsContexts(t *testing.T) {
+	config, clock := configWithCooldownClock()
+	tracker := newDeliveryCooldownTracker(clock.nowFn)
+	config.DeliveryCooldownTracker = tracker
+	ep, es := createEventProcessorAndSender(config)
+	defer ep.Close()
+
+	// A batch that introduces a context is held in flight, the tracker is reset, and then the batch
+	// is refused. Its outcome is stale, so it opens no window, but the introduction was still lost.
+	gateCh := make(chan struct{})
+	waitingCh := make(chan struct{}, 10)
+	es.setGate(gateCh, waitingCh)
+	es.setResult(unexpectedResult())
+	flag := FlagEventProperties{Key: "flagkey", Version: 11}
+	fe := defaultEventFactory.NewEvaluationData(flag, basicContext(), testEvalDetailWithoutReason,
+		false, ldvalue.Null(), "", ldvalue.OptionalInt{}, false)
+	ep.RecordEvaluation(fe)
+	ep.Flush()
+	<-waitingCh
+	assertEventsReceived(t, es, anyIndexEvent(), anySummaryEvent())
+
+	tracker.Reset()
+	es.setResult(EventSenderResult{Success: true})
+	close(gateCh)
+	// Two syncs: the first lets the flush worker publish its result, the second lets the main loop
+	// consume it.
+	ep.waitUntilInactive()
+	ep.waitUntilInactive()
+	require.False(t, tracker.InCooldown())
+
+	// The next payload for the same context introduces it again.
 	ep.RecordEvaluation(fe)
 	ep.Flush()
 	assertEventsReceived(t, es, anyIndexEvent(), anySummaryEvent())

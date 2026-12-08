@@ -1,6 +1,7 @@
 package ldevents
 
 import (
+	"sync"
 	"time"
 )
 
@@ -11,69 +12,63 @@ const (
 	cooldownResetThreshold = 2
 )
 
-// windowToken identifies the span between window boundaries in which a delivery was dispatched.
-// The zero value is never current, so an unstamped payload cannot pass for a live delivery.
-type windowToken struct {
+// WindowToken identifies the span between window boundaries in which a delivery was dispatched.
+// Obtain one from the same tracker's BeginDelivery. The zero value is never current, so an
+// unstamped payload cannot pass for a live delivery.
+type WindowToken struct {
 	generation int
 }
 
-// deliveryCooldownTracker decides when analytics event delivery is in a cooldown window after an
-// unexpected failure, so that a condition such as an invalid SDK key backs delivery off instead
-// of permanently disabling it. Outcomes with a stale windowToken update nothing, which confines
-// ladder movement and the success streak to actual probes under concurrent deliveries.
+// DeliveryCooldownTracker decides when analytics event delivery is in a cooldown window after an
+// unexpected failure, so that a condition such as an invalid SDK key backs delivery off instead of
+// permanently disabling it.
 //
-// The tracker is pure state: it starts no timers and does no I/O or logging. It is not safe for
-// concurrent use; the dispatcher accesses it only from its main goroutine.
-type deliveryCooldownTracker struct {
+// A tracker is safe for concurrent use. Each event processor needs its own tracker.
+type DeliveryCooldownTracker struct {
+	lock                 sync.Mutex
 	nowFn                func() time.Time
 	attempts             int
 	consecutiveSuccesses int
 	windowEnd            time.Time
 	epoch                int
+	warnedThisWindow     bool
 }
 
-func newDeliveryCooldownTracker(nowFn func() time.Time) *deliveryCooldownTracker {
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	return &deliveryCooldownTracker{nowFn: nowFn}
+// NewDeliveryCooldownTracker creates a DeliveryCooldownTracker with no cooldown window in effect.
+func NewDeliveryCooldownTracker() *DeliveryCooldownTracker {
+	return &DeliveryCooldownTracker{}
 }
 
-// inCooldown reports whether a cooldown window is in effect.
-func (c *deliveryCooldownTracker) inCooldown() bool {
-	return !c.windowEnd.IsZero() && c.nowFn().Before(c.windowEnd)
+// newDeliveryCooldownTracker creates a tracker that reads the time from nowFn, or from time.Now if
+// nowFn is nil.
+func newDeliveryCooldownTracker(nowFn func() time.Time) *DeliveryCooldownTracker {
+	return &DeliveryCooldownTracker{nowFn: nowFn}
 }
 
-// beginDelivery returns the token that a delivery dispatched now must present with its outcome.
-func (c *deliveryCooldownTracker) beginDelivery() windowToken {
-	return windowToken{generation: c.epoch + 1}
+// InCooldown reports whether a cooldown window is in effect.
+func (c *DeliveryCooldownTracker) InCooldown() bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.windowInEffect()
 }
 
-// isCurrent reports whether a delivery dispatched with this token is from the current era, that
-// is, no window has opened or ended since the token was issued.
-func (c *deliveryCooldownTracker) isCurrent(token windowToken) bool {
-	return token.generation == c.epoch+1
+// BeginDelivery returns the token that a delivery beginning now must pass with its outcome.
+func (c *DeliveryCooldownTracker) BeginDelivery() WindowToken {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return WindowToken{generation: c.epoch + 1}
 }
 
-// remaining reports how much of the current window is left, or zero outside a window.
-func (c *deliveryCooldownTracker) remaining() time.Duration {
-	if c.windowEnd.IsZero() {
-		return 0
-	}
-	if r := c.windowEnd.Sub(c.nowFn()); r > 0 {
-		return r
-	}
-	return 0
-}
-
-// recordSuccess records a successful delivery. The retry state resets only after
-// cooldownResetThreshold consecutive successes. It returns true when this success is the first probe
-// after a window ended.
-func (c *deliveryCooldownTracker) recordSuccess(token windowToken) (resumed bool) {
-	if !c.isCurrent(token) {
+// RecordSuccess records a successful delivery. The retry state resets only after
+// cooldownResetThreshold consecutive successes. It returns true when this success is the first
+// after a cooldown window ended.
+func (c *DeliveryCooldownTracker) RecordSuccess(token WindowToken) (resumed bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if !c.tokenIsCurrent(token) {
 		return false
 	}
-	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
+	if c.windowInEffect() { // COVERAGE: defensive; an outcome with a current token cannot arrive inside a window
 		return false
 	}
 	if !c.windowEnd.IsZero() {
@@ -89,20 +84,22 @@ func (c *deliveryCooldownTracker) recordSuccess(token windowToken) (resumed bool
 	return resumed
 }
 
-// recordFailure records a delivery failure that was not unexpected. It breaks the
-// consecutive-success streak, even on a stale token, but never opens or lengthens a window.
-func (c *deliveryCooldownTracker) recordFailure(token windowToken) {
-	if token == (windowToken{}) {
+// RecordFailure records a delivery failure that was not unexpected. It breaks the run of
+// consecutive successes but never opens or lengthens a cooldown window.
+func (c *DeliveryCooldownTracker) RecordFailure(token WindowToken) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if token == (WindowToken{}) {
 		return // unstamped: not the outcome of a real delivery
 	}
 	// A real failure breaks the streak regardless of its era: the reset threshold counts
 	// consecutive successful deliveries, and a failure between two successes makes them
 	// non-consecutive no matter which round dispatched it.
 	c.consecutiveSuccesses = 0
-	if !c.isCurrent(token) {
+	if !c.tokenIsCurrent(token) {
 		return
 	}
-	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
+	if c.windowInEffect() { // COVERAGE: defensive; an outcome with a current token cannot arrive inside a window
 		return
 	}
 	if !c.windowEnd.IsZero() {
@@ -113,23 +110,26 @@ func (c *deliveryCooldownTracker) recordFailure(token windowToken) {
 	}
 }
 
-// recordUnexpectedFailure records a delivery failure classified as unexpected, opening a cooldown
-// window. A stale token still breaks the consecutive-success streak but never opens or steps a
-// window.
-func (c *deliveryCooldownTracker) recordUnexpectedFailure(token windowToken) (time.Duration, bool) {
-	if token == (windowToken{}) {
+// RecordUnexpectedFailure records a delivery failure classified as unexpected. If it opens a
+// cooldown window, it returns the window's length and true. The outcome of a delivery that began
+// before a window opened or ended, or before Reset was called, opens no window.
+func (c *DeliveryCooldownTracker) RecordUnexpectedFailure(token WindowToken) (time.Duration, bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if token == (WindowToken{}) {
 		return 0, false // unstamped: not the outcome of a real delivery
 	}
-	// See recordFailure: a real failure breaks the streak regardless of its era.
+	// See RecordFailure: a real failure breaks the streak regardless of its era.
 	c.consecutiveSuccesses = 0
-	if !c.isCurrent(token) {
+	if !c.tokenIsCurrent(token) {
 		return 0, false
 	}
-	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
+	if c.windowInEffect() { // COVERAGE: defensive; an outcome with a current token cannot arrive inside a window
 		return 0, false
 	}
 	c.attempts++
 	c.epoch++
+	c.warnedThisWindow = false
 	window := cooldownMaxDelay
 	// Compare against the ceiling scaled down rather than the base scaled up, so the shift cannot
 	// overflow. (A shift of 63 or more would always be clamped anyway.)
@@ -137,6 +137,64 @@ func (c *deliveryCooldownTracker) recordUnexpectedFailure(token windowToken) (ti
 	if exponent >= 0 && exponent < 63 && cooldownInitialDelay <= cooldownMaxDelay>>exponent {
 		window = cooldownInitialDelay << exponent
 	}
-	c.windowEnd = c.nowFn().Add(window)
+	c.windowEnd = c.now().Add(window)
 	return window, true
+}
+
+// TakeDiscardWarning reports whether this is the first call since the current cooldown window
+// opened, so that the first discard of each window can be reported more prominently than the rest,
+// along with how much of the window is left. Outside a window it reports false.
+func (c *DeliveryCooldownTracker) TakeDiscardWarning() (first bool, remaining time.Duration) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if !c.windowInEffect() {
+		// The window ended or was reset after the caller saw it: there is no window to warn about.
+		return false, 0
+	}
+	first = !c.warnedThisWindow
+	c.warnedThisWindow = true
+	return first, c.windowRemaining()
+}
+
+// Reset returns the tracker to its initial state: no cooldown window is in effect and the backoff
+// starts over. Deliveries that began before Reset do not affect the tracker afterwards.
+func (c *DeliveryCooldownTracker) Reset() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	// Advance the epoch rather than resetting it, so the outcome of a delivery that began before the
+	// reset is stale and cannot reopen a window.
+	c.epoch++
+	c.windowEnd = time.Time{}
+	c.attempts = 0
+	c.consecutiveSuccesses = 0
+	c.warnedThisWindow = false
+}
+
+// The methods below require c.lock to be held.
+
+func (c *DeliveryCooldownTracker) now() time.Time {
+	if c.nowFn == nil {
+		return time.Now()
+	}
+	return c.nowFn()
+}
+
+func (c *DeliveryCooldownTracker) windowInEffect() bool {
+	return !c.windowEnd.IsZero() && c.now().Before(c.windowEnd)
+}
+
+// tokenIsCurrent reports whether a delivery that began with this token is from the current era,
+// that is, no window has opened or ended, and Reset has not been called, since the token was issued.
+func (c *DeliveryCooldownTracker) tokenIsCurrent(token WindowToken) bool {
+	return token.generation == c.epoch+1
+}
+
+func (c *DeliveryCooldownTracker) windowRemaining() time.Duration {
+	if c.windowEnd.IsZero() {
+		return 0
+	}
+	if r := c.windowEnd.Sub(c.now()); r > 0 {
+		return r
+	}
+	return 0
 }
