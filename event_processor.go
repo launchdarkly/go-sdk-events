@@ -551,27 +551,24 @@ func (ed *eventDispatcher) contextForIndexOrIdentify(eventContext EventInputCont
 	}
 	// This runs for every evaluation and custom event, so the cases where no part or every part is
 	// anonymous are decided without allocating.
+	partCount := eventContext.context.IndividualContextCount()
 	anonymousParts := countAnonymousParts(eventContext.context)
 	if anonymousParts == 0 {
 		return eventContext
 	}
-	if anonymousParts == eventContext.context.IndividualContextCount() {
+	if anonymousParts == partCount {
 		return EventInputContext{context: ldcontext.NewMulti()}
 	}
-	parts := eventContext.context.GetAllIndividualContexts(nil)
 
-	var filteredParts []ldcontext.Context
-
-	for _, ctx := range parts {
-		if !ctx.Anonymous() {
-			filteredParts = append(filteredParts, ctx)
+	filteredParts := make([]ldcontext.Context, 0, partCount-anonymousParts)
+	for i := 0; i < partCount; i++ {
+		if part := eventContext.context.IndividualContextByIndex(i); !part.Anonymous() {
+			filteredParts = append(filteredParts, part)
 		}
 	}
 
-	filteredContext := ldcontext.NewMulti(filteredParts...)
-
 	return EventInputContext{
-		context: filteredContext,
+		context: ldcontext.NewMulti(filteredParts...),
 	}
 }
 
