@@ -416,14 +416,8 @@ func (ed *eventDispatcher) processEvent(evt anyEventInput) {
 	}
 	// For each context we haven't seen before, we add an index event before the event that referenced
 	// the context - unless the original event will contain an inline context (e.g. an identify event).
-	//
-	// The key cache holds the keys of the contexts that index and identify events carry, so anonymous
-	// contexts are omitted before the lookup. A context that is entirely anonymous has nothing to
-	// index and takes no place in the cache, and a context that is partly anonymous is deduplicated
-	// by its non-anonymous parts, the same key that an identify event for it records.
-	//
-	// A preserialized context, from the PHP SDK, is indexed as it is: the omission setting is per SDK,
-	// and the PHP SDK cannot support it since it doesn't generate index events.
+	// Anonymous contexts are omitted before the lookup, so the cache holds the same key an identify
+	// event records, and a context with nothing left to index is skipped.
 	indexContext := ed.contextForIndexOrIdentify(eventContext)
 	if indexContext.preserialized != nil || indexContext.context.Err() == nil {
 		if ed.userKeys.add(indexContext.context.FullyQualifiedKey()) {
