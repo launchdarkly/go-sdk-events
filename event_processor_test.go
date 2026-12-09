@@ -1487,6 +1487,105 @@ func TestEventsStillEmitIndexEventsWithAnonymousContexts(t *testing.T) {
 	}
 }
 
+func TestOmittedAnonymousContextsDoNotDisplaceKnownContextKeys(t *testing.T) {
+	withFeatureEventOrCustomEvent(t,
+		func(t *testing.T, sendEventFn func(EventProcessor, EventInputContext) (anyEventInput, ldtime.UnixMillisecondTime, []m.Matcher), finalEventMatchers []m.Matcher) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+			config.UserKeysCapacity = 2
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			knownContext := Context(ldcontext.New("known-key"))
+
+			// See the known context, then as many distinct anonymous contexts as the key cache
+			// holds, then the known context again.
+			_, creationDate, allEventMatchers := sendEventFn(ep, knownContext)
+			for i := 0; i < config.UserKeysCapacity; i++ {
+				anonContext := Context(ldcontext.NewBuilder(fmt.Sprintf("anon-key-%d", i)).Anonymous(true).Build())
+				_, _, moreMatchers := sendEventFn(ep, anonContext)
+				allEventMatchers = append(allEventMatchers, moreMatchers...)
+			}
+			_, _, moreMatchers := sendEventFn(ep, knownContext)
+			allEventMatchers = append(allEventMatchers, moreMatchers...)
+			ep.Flush()
+
+			// The known context is indexed once, and the anonymous contexts are not indexed.
+			allEventMatchers = append(allEventMatchers,
+				m.JSONEqual(map[string]interface{}{
+					"kind":         "index",
+					"creationDate": creationDate,
+					"context":      contextJSON(knownContext, config),
+				}))
+			allEventMatchers = append(allEventMatchers, finalEventMatchers...)
+			assertEventsReceived(t, es, allEventMatchers...)
+			es.assertNoMoreEvents(t)
+		})
+}
+
+func TestIndexEventsForPartlyAnonymousContextsAreDeduplicatedByNonAnonymousParts(t *testing.T) {
+	withFeatureEventOrCustomEvent(t,
+		func(t *testing.T, sendEventFn func(EventProcessor, EventInputContext) (anyEventInput, ldtime.UnixMillisecondTime, []m.Matcher), finalEventMatchers []m.Matcher) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			orgContext := ldcontext.NewWithKind("org", "org-key")
+
+			// Send events for several multi-contexts that differ only in their anonymous part.
+			var creationDate ldtime.UnixMillisecondTime
+			var allEventMatchers []m.Matcher
+			for i := 0; i < 3; i++ {
+				anonContext := ldcontext.NewBuilder(fmt.Sprintf("anon-key-%d", i)).Anonymous(true).Build()
+				_, date, moreMatchers := sendEventFn(ep, Context(ldcontext.NewMulti(anonContext, orgContext)))
+				if i == 0 {
+					creationDate = date
+				}
+				allEventMatchers = append(allEventMatchers, moreMatchers...)
+			}
+			ep.Flush()
+
+			// The non-anonymous part is indexed once.
+			allEventMatchers = append(allEventMatchers,
+				m.JSONEqual(map[string]interface{}{
+					"kind":         "index",
+					"creationDate": creationDate,
+					"context":      contextJSON(Context(orgContext), config),
+				}))
+			allEventMatchers = append(allEventMatchers, finalEventMatchers...)
+			assertEventsReceived(t, es, allEventMatchers...)
+			es.assertNoMoreEvents(t)
+		})
+}
+
+func TestIdentifyEventSuppressesIndexEventForPartlyAnonymousContext(t *testing.T) {
+	withFeatureEventOrCustomEvent(t,
+		func(t *testing.T, sendEventFn func(EventProcessor, EventInputContext) (anyEventInput, ldtime.UnixMillisecondTime, []m.Matcher), finalEventMatchers []m.Matcher) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			anonContext := ldcontext.NewBuilder("anon-key").Anonymous(true).Build()
+			multiContext := Context(ldcontext.NewMulti(anonContext, ldcontext.NewWithKind("org", "org-key")))
+
+			// Identify the context, then send an event for the same context.
+			ep.RecordIdentifyEvent(defaultEventFactory.NewIdentifyEventData(multiContext, ldvalue.OptionalInt{}))
+			_, _, allEventMatchers := sendEventFn(ep, multiContext)
+			ep.Flush()
+
+			// The identify event carries the context, so no index event follows it.
+			allEventMatchers = append(allEventMatchers, identifyEventForContextKey("org-key"))
+			allEventMatchers = append(allEventMatchers, finalEventMatchers...)
+			assertEventsReceived(t, es, allEventMatchers...)
+			es.assertNoMoreEvents(t)
+		})
+}
+
 // used only for testing - ensures that all pending messages and flushes have completed
 func (ep *defaultEventProcessor) waitUntilInactive() {
 	m := syncEventsMessage{replyCh: make(chan struct{})}

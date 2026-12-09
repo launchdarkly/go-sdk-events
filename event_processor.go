@@ -416,34 +416,22 @@ func (ed *eventDispatcher) processEvent(evt anyEventInput) {
 	}
 	// For each context we haven't seen before, we add an index event before the event that referenced
 	// the context - unless the original event will contain an inline context (e.g. an identify event).
-	alreadySeenUser := ed.userKeys.add(eventContext.context.FullyQualifiedKey())
-	if alreadySeenUser {
-		ed.deduplicatedContexts++
-	} else {
-		// If the context hasn't been preserialized, then we potentially need
-		// to deal with anonymous redaction. If that redaction results in an
-		// invalid context, then we will not send the index event.
-		if eventContext.preserialized == nil {
-			filteredContext := ed.contextForIndexOrIdentify(eventContext)
-			// After filtering the context may not be valid, and we will not want to
-			// add it to the outbox.
-			if filteredContext.context.Err() == nil {
-				indexEvent := indexEvent{
-					BaseEvent{CreationDate: creationDate, Context: filteredContext},
-				}
-				ed.outbox.addEvent(indexEvent)
-			}
+	//
+	// The key cache holds the keys of the contexts that index and identify events carry, so anonymous
+	// contexts are omitted before the lookup. A context that is entirely anonymous has nothing to
+	// index and takes no place in the cache, and a context that is partly anonymous is deduplicated
+	// by its non-anonymous parts, the same key that an identify event for it records.
+	//
+	// A preserialized context, from the PHP SDK, is indexed as it is: the omission setting is per SDK,
+	// and the PHP SDK cannot support it since it doesn't generate index events.
+	indexContext := ed.contextForIndexOrIdentify(eventContext)
+	if indexContext.preserialized != nil || indexContext.context.Err() == nil {
+		if ed.userKeys.add(indexContext.context.FullyQualifiedKey()) {
+			ed.deduplicatedContexts++
 		} else {
-			// If the context was preserialized, then we will just generate the
-			// index event PHP requires without any type of redaction.
-			//
-			// The redaction setting is per SDK. The PHP SDK cannot support
-			// that option since it doesn't generate index events so we default
-			// to sending the full payload.
-			indexEvent := indexEvent{
-				BaseEvent{CreationDate: creationDate, Context: eventContext},
-			}
-			ed.outbox.addEvent(indexEvent)
+			ed.outbox.addEvent(indexEvent{
+				BaseEvent{CreationDate: creationDate, Context: indexContext},
+			})
 		}
 	}
 	if willAddFullEvent && ed.shouldSample(samplingRatio) {
@@ -567,6 +555,15 @@ func (ed *eventDispatcher) contextForIndexOrIdentify(eventContext EventInputCont
 		// This is an event from PHP; we expect that SDK to have already done this filtering.
 		return eventContext
 	}
+	// This runs for every evaluation and custom event, so the cases where no part or every part is
+	// anonymous are decided without allocating.
+	anonymousParts := countAnonymousParts(eventContext.context)
+	if anonymousParts == 0 {
+		return eventContext
+	}
+	if anonymousParts == eventContext.context.IndividualContextCount() {
+		return EventInputContext{context: ldcontext.NewMulti()}
+	}
 	parts := eventContext.context.GetAllIndividualContexts(nil)
 
 	var filteredParts []ldcontext.Context
@@ -582,6 +579,16 @@ func (ed *eventDispatcher) contextForIndexOrIdentify(eventContext EventInputCont
 	return EventInputContext{
 		context: filteredContext,
 	}
+}
+
+func countAnonymousParts(context ldcontext.Context) int {
+	count := 0
+	for i := 0; i < context.IndividualContextCount(); i++ {
+		if context.IndividualContextByIndex(i).Anonymous() {
+			count++
+		}
+	}
+	return count
 }
 
 func runFlushTask(ctx context.Context, config EventsConfiguration, formatter *eventOutputFormatter, flushCh <-chan *flushPayload,
