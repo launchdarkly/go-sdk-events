@@ -1478,8 +1478,13 @@ func TestEventsStillEmitIndexEventsWithAnonymousContexts(t *testing.T) {
 
 			ep.Flush()
 
+			// The index event has the preserialized context as it is, with its anonymous parts.
 			assertEventsReceived(t, es,
-				m.JSONOptProperty("kind").Should(m.Equal("index")),
+				m.JSONEqual(map[string]interface{}{
+					"kind":         "index",
+					"creationDate": ce.CreationDate,
+					"context":      contextJSON(EventInputContext{preserialized: rawJSON}, config),
+				}),
 				m.JSONOptProperty("kind").Should(m.Equal("custom")))
 
 			es.assertNoMoreEvents(t)
@@ -1584,6 +1589,277 @@ func TestIdentifyEventSuppressesIndexEventForPartlyAnonymousContext(t *testing.T
 			assertEventsReceived(t, es, allEventMatchers...)
 			es.assertNoMoreEvents(t)
 		})
+}
+
+func TestNoIndexEventsForMultiContextsWithOnlyAnonymousParts(t *testing.T) {
+	withFeatureEventOrCustomEvent(t,
+		func(t *testing.T, sendEventFn func(EventProcessor, EventInputContext) (anyEventInput, ldtime.UnixMillisecondTime, []m.Matcher), finalEventMatchers []m.Matcher) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			anonMultiContext := Context(ldcontext.NewMulti(
+				ldcontext.NewBuilder("anon-key").Anonymous(true).Build(),
+				ldcontext.NewBuilder("anon-org-key").Kind("org").Anonymous(true).Build(),
+			))
+
+			_, _, allEventMatchers := sendEventFn(ep, anonMultiContext)
+			_, _, moreMatchers := sendEventFn(ep, anonMultiContext)
+			allEventMatchers = append(allEventMatchers, moreMatchers...)
+			ep.Flush()
+
+			allEventMatchers = append(allEventMatchers, finalEventMatchers...)
+			assertEventsReceived(t, es, allEventMatchers...)
+			es.assertNoMoreEvents(t)
+		})
+}
+
+func TestIndexEventsForPartlyAnonymousContextsWithManyKindsAreDeduplicatedByNonAnonymousParts(t *testing.T) {
+	withFeatureEventOrCustomEvent(t,
+		func(t *testing.T, sendEventFn func(EventProcessor, EventInputContext) (anyEventInput, ldtime.UnixMillisecondTime, []m.Matcher), finalEventMatchers []m.Matcher) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			orgContext := ldcontext.NewWithKind("org", "org-key")
+			deviceContext := ldcontext.NewWithKind("device", "device-key")
+
+			// Two parts remain after the omission, so the index event has a multi-context.
+			var creationDate ldtime.UnixMillisecondTime
+			var allEventMatchers []m.Matcher
+			for i := 0; i < 3; i++ {
+				anonContext := ldcontext.NewBuilder(fmt.Sprintf("anon-key-%d", i)).Anonymous(true).Build()
+				_, date, moreMatchers := sendEventFn(ep, Context(ldcontext.NewMulti(anonContext, orgContext, deviceContext)))
+				if i == 0 {
+					creationDate = date
+				}
+				allEventMatchers = append(allEventMatchers, moreMatchers...)
+			}
+			// The same non-anonymous parts without an anonymous part are already known.
+			_, _, moreMatchers := sendEventFn(ep, Context(ldcontext.NewMulti(orgContext, deviceContext)))
+			allEventMatchers = append(allEventMatchers, moreMatchers...)
+			ep.Flush()
+
+			allEventMatchers = append(allEventMatchers,
+				m.JSONEqual(map[string]interface{}{
+					"kind":         "index",
+					"creationDate": creationDate,
+					"context":      contextJSON(Context(ldcontext.NewMulti(orgContext, deviceContext)), config),
+				}))
+			allEventMatchers = append(allEventMatchers, finalEventMatchers...)
+			assertEventsReceived(t, es, allEventMatchers...)
+			es.assertNoMoreEvents(t)
+		})
+}
+
+func TestPartlyAnonymousContextSharesCacheEntryWithItsNonAnonymousPart(t *testing.T) {
+	withFeatureEventOrCustomEvent(t,
+		func(t *testing.T, sendEventFn func(EventProcessor, EventInputContext) (anyEventInput, ldtime.UnixMillisecondTime, []m.Matcher), finalEventMatchers []m.Matcher) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			orgContext := Context(ldcontext.NewWithKind("org", "org-key"))
+			anonContext := ldcontext.NewBuilder("anon-key").Anonymous(true).Build()
+			multiContext := Context(ldcontext.NewMulti(anonContext, orgContext.context))
+
+			_, creationDate, allEventMatchers := sendEventFn(ep, orgContext)
+			_, _, moreMatchers := sendEventFn(ep, multiContext)
+			allEventMatchers = append(allEventMatchers, moreMatchers...)
+			ep.Flush()
+
+			allEventMatchers = append(allEventMatchers,
+				m.JSONEqual(map[string]interface{}{
+					"kind":         "index",
+					"creationDate": creationDate,
+					"context":      contextJSON(orgContext, config),
+				}))
+			allEventMatchers = append(allEventMatchers, finalEventMatchers...)
+			assertEventsReceived(t, es, allEventMatchers...)
+			es.assertNoMoreEvents(t)
+		})
+}
+
+func TestIndexEventPrecedesTheEventThatCausedIt(t *testing.T) {
+	anonContext := ldcontext.NewBuilder("anon-key").Anonymous(true).Build()
+	orgContext := ldcontext.NewWithKind("org", "org-key")
+
+	contextsToTest := []struct {
+		name         string
+		context      EventInputContext
+		indexContext EventInputContext
+	}{
+		{"context without anonymous parts", Context(orgContext), Context(orgContext)},
+		{"partly anonymous context", Context(ldcontext.NewMulti(anonContext, orgContext)), Context(orgContext)},
+	}
+
+	for _, testContext := range contextsToTest {
+		t.Run(testContext.name, func(t *testing.T) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			flag := FlagEventProperties{Key: "flagkey", Version: 11, RequireFullEvent: true}
+			fe := defaultEventFactory.NewEvaluationData(flag, testContext.context, testEvalDetailWithoutReason,
+				false, ldvalue.Null(), "", ldvalue.OptionalInt{}, false)
+			ep.RecordEvaluation(fe)
+			ce := defaultEventFactory.NewCustomEventData("eventkey", testContext.context, ldvalue.Null(), false, 0,
+				ldvalue.OptionalInt{})
+			ep.RecordCustomEvent(ce)
+			ep.Flush()
+
+			received := make([]json.RawMessage, 0, 4)
+			for i := 0; i < 4; i++ {
+				event, ok := es.tryAwaitEvent()
+				require.True(t, ok, "timed out waiting for event %d; got: %s", i, jsonhelpers.ToJSONString(received))
+				received = append(received, event)
+			}
+			m.In(t).Assert(received, m.Items(
+				m.JSONEqual(map[string]interface{}{
+					"kind":         "index",
+					"creationDate": fe.CreationDate,
+					"context":      contextJSON(testContext.indexContext, config),
+				}),
+				featureEventForFlag(flag),
+				anyCustomEvent(),
+				anySummaryEvent(),
+			))
+			es.assertNoMoreEvents(t)
+		})
+	}
+}
+
+func TestDeduplicatedContextsCountWithOmittedAnonymousContexts(t *testing.T) {
+	anonContext := ldcontext.NewBuilder("anon-key").Anonymous(true).Build()
+	orgContext := ldcontext.NewWithKind("org", "org-key")
+
+	contextsToTest := []struct {
+		name                 string
+		contexts             []EventInputContext
+		expectedDeduplicated int
+	}{
+		{
+			// These contexts have nothing to index, so the cache does not deduplicate them.
+			name:                 "anonymous context",
+			contexts:             []EventInputContext{Context(anonContext), Context(anonContext), Context(anonContext)},
+			expectedDeduplicated: 0,
+		},
+		{
+			name: "partly anonymous contexts with different anonymous parts",
+			contexts: []EventInputContext{
+				Context(ldcontext.NewMulti(anonContext, orgContext)),
+				Context(ldcontext.NewMulti(ldcontext.NewBuilder("other-anon-key").Anonymous(true).Build(), orgContext)),
+				Context(orgContext),
+			},
+			expectedDeduplicated: 2,
+		},
+	}
+
+	for _, testContext := range contextsToTest {
+		t.Run(testContext.name, func(t *testing.T) {
+			config := basicConfigWithoutPrivateAttrs()
+			config.OmitAnonymousContexts = true
+			config.forceDiagnosticRecordingInterval = 100 * time.Millisecond
+			periodicEventGate := make(chan struct{})
+			config.DiagnosticsManager = NewDiagnosticsManager(NewDiagnosticID("sdkkey"), ldvalue.Null(), ldvalue.Null(),
+				time.Now(), periodicEventGate)
+
+			ep, es := createEventProcessorAndSender(config)
+			defer ep.Close()
+
+			m.In(t).Assert(es.awaitDiagnosticEvent(t), eventKindIs("diagnostic-init"))
+
+			for _, context := range testContext.contexts {
+				ep.RecordCustomEvent(defaultEventFactory.NewCustomEventData("key", context, ldvalue.Null(), false, 0,
+					ldvalue.OptionalInt{}))
+			}
+			ep.Flush()
+
+			periodicEventGate <- struct{}{} // the periodic event waits for this
+
+			m.In(t).Assert(es.awaitDiagnosticEvent(t), m.AllOf(
+				eventKindIs("diagnostic"),
+				m.JSONProperty("deduplicatedUsers").Should(m.Equal(testContext.expectedDeduplicated)),
+			))
+		})
+	}
+}
+
+func TestIndexKeyMatchesKeyOfContextForIndex(t *testing.T) {
+	anonUser := ldcontext.NewBuilder("anon-key").Anonymous(true).Build()
+	anonOrg := ldcontext.NewBuilder("anon-org-key").Kind("org").Anonymous(true).Build()
+	user := ldcontext.New("user-key")
+	// The key of a user context in a multi-context has the kind and percent-encoding.
+	userWithReservedChars := ldcontext.New("a:b%c")
+	org := ldcontext.NewWithKind("org", "org:key%")
+	device := ldcontext.NewWithKind("device", "device-key")
+	zone := ldcontext.NewWithKind("zone", "zone-key")
+	anonX := ldcontext.NewBuilder("x-key").Kind("x").Anonymous(true).Build()
+
+	contexts := map[string]ldcontext.Context{
+		"single":                               user,
+		"single anonymous":                     anonUser,
+		"invalid":                              ldcontext.New(""),
+		"multi without anonymous parts":        ldcontext.NewMulti(user, org),
+		"multi with only anonymous parts":      ldcontext.NewMulti(anonUser, anonOrg),
+		"multi with one non-anonymous part":    ldcontext.NewMulti(anonUser, org),
+		"multi with one non-anonymous user":    ldcontext.NewMulti(userWithReservedChars, anonOrg),
+		"multi with two non-anonymous parts":   ldcontext.NewMulti(anonUser, org, device),
+		"multi with a non-anonymous user":      ldcontext.NewMulti(userWithReservedChars, anonOrg, device, zone),
+		"multi with anonymous parts in middle": ldcontext.NewMulti(user, anonOrg, device, anonX, zone),
+		"multi with an invalid part":           ldcontext.NewMulti(anonUser, ldcontext.NewWithKind("org", "")),
+	}
+
+	for _, omit := range []bool{false, true} {
+		for name, c := range contexts {
+			t.Run(fmt.Sprintf("%s, omit anonymous contexts %t", name, omit), func(t *testing.T) {
+				ed := &eventDispatcher{config: EventsConfiguration{OmitAnonymousContexts: omit}}
+				indexContext := ed.contextForIndexOrIdentify(Context(c))
+
+				key, ok := ed.indexKey(Context(c))
+
+				assert.Equal(t, indexContext.context.Err() == nil, ok)
+				if ok {
+					assert.Equal(t, indexContext.context.FullyQualifiedKey(), key)
+				}
+			})
+		}
+	}
+}
+
+func TestIndexKeyAllocations(t *testing.T) {
+	anonUser := ldcontext.NewBuilder("anon-key").Anonymous(true).Build()
+	org := ldcontext.NewWithKind("org", "org-key")
+	device := ldcontext.NewWithKind("device", "device-key")
+
+	contextsToTest := []struct {
+		name           string
+		context        ldcontext.Context
+		expectedAllocs float64
+	}{
+		{"no anonymous parts", ldcontext.NewMulti(org, device), 0},
+		{"only anonymous parts", anonUser, 0},
+		{"one non-anonymous part", ldcontext.NewMulti(anonUser, org), 0},
+		// Only the key string is allocated.
+		{"two non-anonymous parts", ldcontext.NewMulti(anonUser, org, device), 1},
+	}
+
+	ed := &eventDispatcher{config: EventsConfiguration{OmitAnonymousContexts: true}}
+	for _, testContext := range contextsToTest {
+		t.Run(testContext.name, func(t *testing.T) {
+			eventContext := Context(testContext.context)
+			allocs := testing.AllocsPerRun(100, func() { _, _ = ed.indexKey(eventContext) })
+			assert.Equal(t, testContext.expectedAllocs, allocs)
+		})
+	}
 }
 
 // used only for testing - ensures that all pending messages and flushes have completed

@@ -3,6 +3,7 @@ package ldevents
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 
@@ -417,14 +418,14 @@ func (ed *eventDispatcher) processEvent(evt anyEventInput) {
 	// For each context we haven't seen before, we add an index event before the event that referenced
 	// the context - unless the original event will contain an inline context (e.g. an identify event).
 	// Anonymous contexts are omitted before the lookup, so the cache holds the same key an identify
-	// event records, and a context with nothing left to index is skipped.
-	indexContext := ed.contextForIndexOrIdentify(eventContext)
-	if indexContext.preserialized != nil || indexContext.context.Err() == nil {
-		if ed.userKeys.add(indexContext.context.FullyQualifiedKey()) {
+	// event records, and a context with nothing left to index is skipped. Most events find their key
+	// in the cache, so the filtered context is built only on a cache miss.
+	if key, ok := ed.indexKey(eventContext); ok {
+		if ed.userKeys.add(key) {
 			ed.deduplicatedContexts++
 		} else {
 			ed.outbox.addEvent(indexEvent{
-				BaseEvent{CreationDate: creationDate, Context: indexContext},
+				BaseEvent{CreationDate: creationDate, Context: ed.contextForIndexOrIdentify(eventContext)},
 			})
 		}
 	}
@@ -549,37 +550,108 @@ func (ed *eventDispatcher) contextForIndexOrIdentify(eventContext EventInputCont
 		// This is an event from PHP; we expect that SDK to have already done this filtering.
 		return eventContext
 	}
-	// This runs for every evaluation and custom event, so the cases where no part or every part is
-	// anonymous are decided without allocating.
-	partCount := eventContext.context.IndividualContextCount()
-	anonymousParts := countAnonymousParts(eventContext.context)
-	if anonymousParts == 0 {
+	c := eventContext.context
+	partCount := c.IndividualContextCount()
+	switch countAnonymousParts(c) {
+	case 0:
 		return eventContext
-	}
-	if anonymousParts == partCount {
+	case partCount:
 		return EventInputContext{context: ldcontext.NewMulti()}
+	case partCount - 1:
+		return EventInputContext{context: onlyNonAnonymousPart(c)}
 	}
-
-	filteredParts := make([]ldcontext.Context, 0, partCount-anonymousParts)
+	filteredParts := make([]ldcontext.Context, 0, partCount)
 	for i := 0; i < partCount; i++ {
-		if part := eventContext.context.IndividualContextByIndex(i); !part.Anonymous() {
+		if part := c.IndividualContextByIndex(i); !part.Anonymous() {
 			filteredParts = append(filteredParts, part)
 		}
 	}
-
-	return EventInputContext{
-		context: ldcontext.NewMulti(filteredParts...),
-	}
+	return EventInputContext{context: ldcontext.NewMulti(filteredParts...)}
 }
 
-func countAnonymousParts(context ldcontext.Context) int {
+// indexKey returns the key cache entry for the context that an index event for eventContext carries.
+// It is the fully-qualified key of the result of contextForIndexOrIdentify. The second return value
+// is false when there is nothing to index.
+//
+// This runs for every evaluation and custom event. Thus it gets the key without building the filtered
+// context. It allocates only when two or more parts are not anonymous and at least one part is
+// anonymous. Then it allocates the key string.
+func (ed *eventDispatcher) indexKey(eventContext EventInputContext) (string, bool) {
+	c := eventContext.context
+	if eventContext.preserialized != nil {
+		return c.FullyQualifiedKey(), true
+	}
+	if c.Err() != nil {
+		return "", false
+	}
+	if !ed.config.OmitAnonymousContexts {
+		return c.FullyQualifiedKey(), true
+	}
+	partCount := c.IndividualContextCount()
+	switch countAnonymousParts(c) {
+	case 0:
+		return c.FullyQualifiedKey(), true
+	case partCount:
+		return "", false
+	case partCount - 1:
+		return onlyNonAnonymousPart(c).FullyQualifiedKey(), true
+	}
+	return nonAnonymousMultiContextKey(c), true
+}
+
+func countAnonymousParts(c ldcontext.Context) int {
 	count := 0
-	for i := 0; i < context.IndividualContextCount(); i++ {
-		if context.IndividualContextByIndex(i).Anonymous() {
+	for i := 0; i < c.IndividualContextCount(); i++ {
+		if c.IndividualContextByIndex(i).Anonymous() {
 			count++
 		}
 	}
 	return count
+}
+
+// onlyNonAnonymousPart returns the first part of the context that is not anonymous. Call it only
+// when exactly one part is not anonymous.
+func onlyNonAnonymousPart(c ldcontext.Context) ldcontext.Context {
+	for i := 0; i < c.IndividualContextCount(); i++ {
+		if part := c.IndividualContextByIndex(i); !part.Anonymous() {
+			return part
+		}
+	}
+	return ldcontext.Context{}
+}
+
+// nonAnonymousMultiContextKey returns the fully-qualified key of the multi-context that the
+// non-anonymous parts of the context make. It gives the same result as ldcontext.NewMulti, but it does
+// not build the context. Call it only when two or more parts are not anonymous.
+//
+// A multi-context key is "kind1:key1:kind2:key2", with the parts sorted by kind. The parts of a
+// multi-context are already sorted by kind. In each key, "%" and ":" are percent-encoded. The key of a
+// single context of the default kind is the plain key. Thus that part needs the kind and the encoding.
+// TestIndexKeyMatchesKeyOfContextForIndex compares this function with ldcontext.
+func nonAnonymousMultiContextKey(c ldcontext.Context) string {
+	size := 0
+	for i := 0; i < c.IndividualContextCount(); i++ {
+		size += len(c.IndividualContextByIndex(i).FullyQualifiedKey()) + len(ldcontext.DefaultKind) + 2
+	}
+	var b strings.Builder
+	b.Grow(size)
+	for i := 0; i < c.IndividualContextCount(); i++ {
+		part := c.IndividualContextByIndex(i)
+		if part.Anonymous() {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(':')
+		}
+		if part.Kind() == ldcontext.DefaultKind {
+			b.WriteString(string(ldcontext.DefaultKind))
+			b.WriteByte(':')
+			b.WriteString(strings.ReplaceAll(strings.ReplaceAll(part.Key(), "%", "%25"), ":", "%3A"))
+		} else {
+			b.WriteString(part.FullyQualifiedKey())
+		}
+	}
+	return b.String()
 }
 
 func runFlushTask(ctx context.Context, config EventsConfiguration, formatter *eventOutputFormatter, flushCh <-chan *flushPayload,
