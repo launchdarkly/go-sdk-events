@@ -184,7 +184,7 @@ func startEventDispatcher(
 	}
 
 	if ed.cooldown == nil {
-		ed.cooldown = newDeliveryCooldownTracker(config.timeNowFn)
+		ed.cooldown = NewDeliveryCooldownTrackerWithClock(config.timeNowFn)
 	}
 
 	if ed.currentTimestampFn == nil {

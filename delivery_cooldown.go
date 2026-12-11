@@ -15,6 +15,8 @@ const (
 // WindowToken identifies the span between window boundaries in which a delivery was dispatched.
 // Obtain one from the same tracker's BeginDelivery. The zero value is never current, so an
 // unstamped payload cannot pass for a live delivery.
+//
+// This type is for use by LaunchDarkly components only. It may change in a minor release.
 type WindowToken struct {
 	generation int
 }
@@ -24,6 +26,8 @@ type WindowToken struct {
 // permanently disabling it.
 //
 // A tracker is safe for concurrent use. Each event processor needs its own tracker.
+//
+// This type is for use by LaunchDarkly components only. It may change in a minor release.
 type DeliveryCooldownTracker struct {
 	lock                 sync.Mutex
 	nowFn                func() time.Time
@@ -39,9 +43,11 @@ func NewDeliveryCooldownTracker() *DeliveryCooldownTracker {
 	return &DeliveryCooldownTracker{}
 }
 
-// newDeliveryCooldownTracker creates a tracker that reads the time from nowFn, or from time.Now if
-// nowFn is nil.
-func newDeliveryCooldownTracker(nowFn func() time.Time) *DeliveryCooldownTracker {
+// NewDeliveryCooldownTrackerWithClock creates a DeliveryCooldownTracker that reads the time from
+// nowFn, or from time.Now if nowFn is nil. It lets tests control window expiry.
+//
+// This function is for use by LaunchDarkly components only. It may change in a minor release.
+func NewDeliveryCooldownTrackerWithClock(nowFn func() time.Time) *DeliveryCooldownTracker {
 	return &DeliveryCooldownTracker{nowFn: nowFn}
 }
 
@@ -62,6 +68,10 @@ func (c *DeliveryCooldownTracker) BeginDelivery() WindowToken {
 // RecordSuccess records a successful delivery. The retry state resets only after
 // cooldownResetThreshold consecutive successes. It returns true when this success is the first
 // after a cooldown window ended.
+//
+// The success that ends a window makes every other token issued before it stale. A caller that
+// shares one token across several deliveries should expect that, once one of them ends a window,
+// an unexpected failure among the others opens no window; the next delivery that fails opens it.
 func (c *DeliveryCooldownTracker) RecordSuccess(token WindowToken) (resumed bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -157,7 +167,11 @@ func (c *DeliveryCooldownTracker) TakeDiscardWarning() (first bool, remaining ti
 }
 
 // Reset returns the tracker to its initial state: no cooldown window is in effect and the backoff
-// starts over. Deliveries that began before Reset do not affect the tracker afterwards.
+// starts over. Deliveries that began before Reset do not affect the tracker afterwards. A delivery
+// takes its token when it begins but may read its credentials later, for example through
+// EventSenderConfiguration.BaseHeaders, so one that began before Reset can send new credentials
+// under a stale token. If those credentials are rejected, that outcome is ignored and the next
+// delivery opens the window.
 func (c *DeliveryCooldownTracker) Reset() {
 	c.lock.Lock()
 	defer c.lock.Unlock()

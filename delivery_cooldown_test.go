@@ -42,7 +42,7 @@ func (c *fakeCooldownClock) advance(d time.Duration) {
 }
 
 func newTrackerForTest(clock *fakeCooldownClock) *DeliveryCooldownTracker {
-	return newDeliveryCooldownTracker(clock.nowFn)
+	return NewDeliveryCooldownTrackerWithClock(clock.nowFn)
 }
 
 // windowRemaining reports how much of the current window is left, or zero outside a window. It
@@ -343,7 +343,7 @@ func newDispatcherForResultTests(clock *fakeCooldownClock) *eventDispatcher {
 	config.Loggers = ldlog.NewDisabledLoggers()
 	return &eventDispatcher{
 		config:   config,
-		cooldown: newDeliveryCooldownTracker(clock.nowFn),
+		cooldown: NewDeliveryCooldownTrackerWithClock(clock.nowFn),
 		userKeys: newLruCache(100),
 	}
 }
@@ -796,7 +796,7 @@ func TestStaleUnexpectedFailureBetweenSuccessesPreventsLadderReset(t *testing.T)
 
 func TestDefaultClockOpensWindow(t *testing.T) {
 	// Production passes no clock; the default real-time clock path must work end to end.
-	tracker := newDeliveryCooldownTracker(nil)
+	tracker := NewDeliveryCooldownTrackerWithClock(nil)
 	window, opened := tracker.RecordUnexpectedFailure(tracker.BeginDelivery())
 	require.True(t, opened)
 	assert.Equal(t, cooldownInitialDelay, window)
@@ -1069,7 +1069,7 @@ func TestInWindowDiscardZeroesEventsInLastBatch(t *testing.T) {
 		config:       basicConfigWithoutPrivateAttrs(),
 		outbox:       newEventsOutbox(100, ldlog.NewDisabledLoggers(), NoOpEventMetrics{}),
 		userKeys:     newLruCache(100),
-		cooldown:     newDeliveryCooldownTracker(clock.nowFn),
+		cooldown:     NewDeliveryCooldownTrackerWithClock(clock.nowFn),
 		flushCh:      make(chan *flushPayload, 1),
 		workersGroup: &sync.WaitGroup{},
 	}
@@ -1294,7 +1294,7 @@ func TestNewDeliveryCooldownTrackerStartsOutsideCooldown(t *testing.T) {
 
 func TestProcessorUsesProvidedTrackerAndResetResumesDelivery(t *testing.T) {
 	config, clock := configWithCooldownClock()
-	tracker := newDeliveryCooldownTracker(clock.nowFn)
+	tracker := NewDeliveryCooldownTrackerWithClock(clock.nowFn)
 	config.DeliveryCooldownTracker = tracker
 	ep, es := createEventProcessorAndSender(config)
 	defer ep.Close()
@@ -1314,7 +1314,7 @@ func TestProcessorUsesProvidedTrackerAndResetResumesDelivery(t *testing.T) {
 
 func TestDeliveryInFlightAcrossResetCannotOpenWindow(t *testing.T) {
 	config, clock := configWithCooldownClock()
-	tracker := newDeliveryCooldownTracker(clock.nowFn)
+	tracker := NewDeliveryCooldownTrackerWithClock(clock.nowFn)
 	config.DeliveryCooldownTracker = tracker
 	ep, es := createEventProcessorAndSender(config)
 	defer ep.Close()
@@ -1346,7 +1346,7 @@ func TestDeliveryInFlightAcrossResetCannotOpenWindow(t *testing.T) {
 
 func TestRefusalOfDeliveryInFlightAcrossResetForgetsItsContexts(t *testing.T) {
 	config, clock := configWithCooldownClock()
-	tracker := newDeliveryCooldownTracker(clock.nowFn)
+	tracker := NewDeliveryCooldownTrackerWithClock(clock.nowFn)
 	config.DeliveryCooldownTracker = tracker
 	ep, es := createEventProcessorAndSender(config)
 	defer ep.Close()
