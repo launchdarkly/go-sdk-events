@@ -2,6 +2,18 @@
 
 All notable changes to the project will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [3.10.0](https://github.com/launchdarkly/go-sdk-events/compare/v3.9.0...v3.10.0) (2026-12-11)
+
+
+### Features
+
+* export the delivery cooldown tracker so callers can reset it ([#77](https://github.com/launchdarkly/go-sdk-events/issues/77)) ([05b5590](https://github.com/launchdarkly/go-sdk-events/commit/05b5590af8a83062d17a96cf4fff7af0a726300b))
+
+
+### Bug Fixes
+
+* Prevent repeated index events when anonymous contexts are omitted ([#78](https://github.com/launchdarkly/go-sdk-events/issues/78)) ([406eb9b](https://github.com/launchdarkly/go-sdk-events/commit/406eb9b6ecf591277c7d4854e275aabc02b40d4a))
+
 ## [3.9.0](https://github.com/launchdarkly/go-sdk-events/compare/v3.8.1...v3.9.0) (2026-11-13)
 
 
