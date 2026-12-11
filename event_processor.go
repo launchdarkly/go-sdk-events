@@ -29,19 +29,18 @@ type defaultEventProcessor struct {
 }
 
 type eventDispatcher struct {
-	config                  EventsConfiguration
-	outbox                  *eventsOutbox
-	flushCh                 chan *flushPayload
-	senderResultCh          chan senderResult
-	workersGroup            *sync.WaitGroup
-	userKeys                lruCache
-	lastKnownPastTime       ldtime.UnixMillisecondTime
-	deduplicatedContexts    int
-	eventsInLastBatch       int
-	cooldown                *deliveryCooldownTracker
-	warnedDiscardThisWindow bool // limits the in-window discard warning to once per cooldown window
-	currentTimestampFn      func() ldtime.UnixMillisecondTime
-	sampler                 *ldsampling.RatioSampler
+	config               EventsConfiguration
+	outbox               *eventsOutbox
+	flushCh              chan *flushPayload
+	senderResultCh       chan senderResult
+	workersGroup         *sync.WaitGroup
+	userKeys             lruCache
+	lastKnownPastTime    ldtime.UnixMillisecondTime
+	deduplicatedContexts int
+	eventsInLastBatch    int
+	cooldown             *DeliveryCooldownTracker
+	currentTimestampFn   func() ldtime.UnixMillisecondTime
+	sampler              *ldsampling.RatioSampler
 }
 
 type flushPayload struct {
@@ -49,14 +48,14 @@ type flushPayload struct {
 	events          []anyEventOutput
 	summary         eventSummary
 	completed       chan struct{}
-	token           windowToken
+	token           WindowToken
 }
 
 // senderResult carries a delivery outcome from a flush worker back to the dispatcher, along with
 // the window token the delivery was dispatched under.
 type senderResult struct {
 	result EventSenderResult
-	token  windowToken
+	token  WindowToken
 }
 
 // Payload of the inboxCh channel.
@@ -180,9 +179,13 @@ func startEventDispatcher(
 		senderResultCh:     make(chan senderResult, maxFlushWorkers),
 		workersGroup:       &sync.WaitGroup{},
 		userKeys:           newLruCache(config.UserKeysCapacity),
-		cooldown:           newDeliveryCooldownTracker(config.timeNowFn),
+		cooldown:           config.DeliveryCooldownTracker,
 		currentTimestampFn: config.currentTimeProvider,
 		sampler:            ldsampling.NewSampler(),
+	}
+
+	if ed.cooldown == nil {
+		ed.cooldown = NewDeliveryCooldownTrackerWithClock(config.timeNowFn)
 	}
 
 	if ed.currentTimestampFn == nil {
@@ -322,22 +325,22 @@ func (ed *eventDispatcher) handleSenderResult(sr senderResult) {
 	}
 	switch {
 	case result.IsUnexpectedFailure():
-		if window, opened := ed.cooldown.recordUnexpectedFailure(sr.token); opened {
-			ed.warnedDiscardThisWindow = false
-			// When the cooldown window opens, any index or identify events in the refused batch were
-			// lost with it: forget all context keys so later payloads carry the full contexts again.
-			ed.userKeys.clear()
+		// Any index or identify events in the refused batch were lost with it, whether or not the
+		// failure opens a window (an outcome from before a Reset opens none): forget all context keys
+		// so later payloads carry the full contexts again.
+		ed.userKeys.clear()
+		if window, opened := ed.cooldown.RecordUnexpectedFailure(sr.token); opened {
 			ed.config.Loggers.Errorf(
 				"Event delivery failed with an unexpected error (HTTP status %d);"+
 					" event delivery will not be attempted for the next %s",
 				result.StatusCode, window.Round(time.Second))
 		}
 	case result.Success:
-		if resumed := ed.cooldown.recordSuccess(sr.token); resumed {
+		if resumed := ed.cooldown.RecordSuccess(sr.token); resumed {
 			ed.config.Loggers.Info("Event delivery resumed after cooldown")
 		}
 	default:
-		ed.cooldown.recordFailure(sr.token)
+		ed.cooldown.RecordFailure(sr.token)
 	}
 }
 
@@ -456,7 +459,7 @@ func (ed *eventDispatcher) triggerFlush(completed chan struct{}) {
 	if ed.outbox.summarizer.snapshot().hasCounters() {
 		totalEventCount++
 	}
-	if ed.cooldown.inCooldown() {
+	if ed.cooldown.InCooldown() {
 		ed.discardPayloadInCooldown(completed, totalEventCount)
 		return
 	}
@@ -465,7 +468,7 @@ func (ed *eventDispatcher) triggerFlush(completed chan struct{}) {
 		return
 	}
 	payload := ed.outbox.getPayload(completed)
-	payload.token = ed.cooldown.beginDelivery()
+	payload.token = ed.cooldown.BeginDelivery()
 	ed.workersGroup.Add(1) // Increment the count of active flushes
 	select {
 	case ed.flushCh <- &payload:
@@ -505,9 +508,9 @@ func (ed *eventDispatcher) discardPayloadInCooldown(completed chan struct{}, tot
 		ed.userKeys.clear()
 	}
 	ed.config.EventMetrics.RecordEventsFailedSend(totalEventCount, EventSendFailureMetadata{DiscardedInCooldown: true})
-	remaining := ed.cooldown.remaining().Round(time.Second)
-	if !ed.warnedDiscardThisWindow {
-		ed.warnedDiscardThisWindow = true
+	first, remaining := ed.cooldown.TakeDiscardWarning()
+	remaining = remaining.Round(time.Second)
+	if first {
 		ed.config.Loggers.Warnf("Discarded %d events: event delivery is cooling down for another %s",
 			totalEventCount, remaining)
 	} else {

@@ -55,6 +55,11 @@ type EventsConfiguration struct {
 	// EventMetrics receives metrics about event processing such as dropped event counts.
 	// If nil, no metrics are recorded.
 	EventMetrics EventMetrics
+	// DeliveryCooldownTracker, if not nil, is the delivery cooldown state the event processor uses.
+	// If nil, the event processor creates its own default tracker.
+	//
+	// This field is for use by LaunchDarkly components only. It may change in a minor release.
+	DeliveryCooldownTracker *DeliveryCooldownTracker
 	// Used in testing to instrument the current time.
 	currentTimeProvider func() ldtime.UnixMillisecondTime
 	// Used in testing to set a DiagnosticRecordingInterval that is less than the minimum.
