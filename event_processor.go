@@ -465,6 +465,9 @@ func (ed *eventDispatcher) triggerFlush(completed chan struct{}) {
 	}
 	if totalEventCount == 0 {
 		ed.eventsInLastBatch = 0
+		if completed != nil {
+			close(completed)
+		}
 		return
 	}
 	payload := ed.outbox.getPayload(completed)
