@@ -922,6 +922,44 @@ func TestBlockingFlushTimeout(t *testing.T) {
 	assert.Equal(t, 0, len(didFlush))
 }
 
+func TestBlockingFlushWithNoEvents(t *testing.T) {
+	ep, _ := createEventProcessorAndSender(basicConfigWithoutPrivateAttrs())
+	defer ep.Close()
+
+	// Async Flush with no events should remain a safe no-op (completed == nil).
+	ep.Flush()
+
+	t.Run("positive timeout returns true immediately", func(t *testing.T) {
+		assert.True(t, ep.FlushBlocking(time.Millisecond*50))
+	})
+
+	t.Run("zero timeout returns true without hanging", func(t *testing.T) {
+		returned := make(chan bool, 1)
+		go func() {
+			returned <- ep.FlushBlocking(0)
+		}()
+		select {
+		case ok := <-returned:
+			assert.True(t, ok)
+		case <-time.After(time.Second):
+			t.Fatal("FlushBlocking(0) hung when there were no buffered events")
+		}
+	})
+
+	t.Run("negative timeout returns true without hanging", func(t *testing.T) {
+		returned := make(chan bool, 1)
+		go func() {
+			returned <- ep.FlushBlocking(-time.Second)
+		}()
+		select {
+		case ok := <-returned:
+			assert.True(t, ok)
+		case <-time.After(time.Second):
+			t.Fatal("FlushBlocking(-1s) hung when there were no buffered events")
+		}
+	})
+}
+
 func TestClosingEventProcessorForcesSynchronousFlush(t *testing.T) {
 	ep, es := createEventProcessorAndSender(basicConfigWithoutPrivateAttrs())
 	defer ep.Close()
